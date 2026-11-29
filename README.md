@@ -11,11 +11,11 @@ It exists because on Windows the Antigravity hub keeps its SQLite conversation d
 `ccusage` 20.x honors `ANTIGRAVITY_DATA_DIR`, and that variable **replaces** the default Antigravity roots instead of adding to them. The wrapper:
 
 1. discovers every Antigravity data root (`~/.gemini/antigravity*/conversations`, `~/.config/antigravity/conversations`, plus any `ANTIGRAVITY_DATA_DIR` the user already set);
-2. copies the full SQLite set (`*.db`, `*.db-wal`, `*.db-shm`) into a unique temporary directory under the system temp path, so uncheckpointed WAL data is preserved;
-3. points `ANTIGRAVITY_DATA_DIR` at that snapshot and runs `ccusage`;
-4. restores every environment variable it touched and deletes the snapshot in a `finally` block.
+2. copies the full SQLite set (`*.db`, `*.db-wal`, `*.db-shm`) into **one temporary directory per source root**, so same-named files and their WAL/SHM pairs never get mixed across roots;
+3. points `ANTIGRAVITY_DATA_DIR` at the comma-joined list of those snapshot roots and runs `ccusage` (ccusage 20.x accepts multiple roots);
+4. restores every environment variable it touched and deletes the snapshots in a `finally` block.
 
-No data leaves the machine, and no private database is left behind. Every other source is detected by ccusage itself, so Claude Code, Gemini CLI, Copilot and friends come back automatically.
+No data leaves the machine, and no private database is left behind. Every other source is detected by ccusage itself, so Claude Code, Gemini CLI, Copilot and friends are picked up automatically.
 
 ## Requirements
 
@@ -48,7 +48,9 @@ ccusage-all --since 2026-11-01
 ccusage-all antigravity daily    # any ccusage subcommand is passed through
 ```
 
-No argument means `daily`; a leading option such as `--json` or `--since` is applied to `daily`; `--help`, `--version` and any explicit subcommand are forwarded as-is.
+No argument means `daily`; a leading option such as `--json` or `--since` is applied to `daily`; `--help`/`--version` (and `-h`/`-V`) and any explicit subcommand are forwarded as-is. Other short flags such as `-v` or `-r` are kept as `daily` options so PowerShell never swallows them.
+
+The test suite runs under both Windows PowerShell 5.1 and PowerShell 7 in CI.
 
 ## Tests and CI
 

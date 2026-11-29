@@ -11,11 +11,11 @@
 `ccusage` 20.x 会读取 `ANTIGRAVITY_DATA_DIR`，而且这个变量是**覆盖**默认 Antigravity 路径，不是追加。包装脚本因此：
 
 1. 动态发现所有 Antigravity 数据目录（`~/.gemini/antigravity*/conversations`、`~/.config/antigravity/conversations`，以及用户已设置的 `ANTIGRAVITY_DATA_DIR`）；
-2. 把完整的 SQLite 文件集（`*.db`、`*.db-wal`、`*.db-shm`）复制到系统临时目录下的唯一子目录，保证 WAL 里尚未 checkpoint 的最新数据不丢；
-3. 把 `ANTIGRAVITY_DATA_DIR` 指向这份快照，再运行 `ccusage`；
+2. 把完整的 SQLite 文件集（`*.db`、`*.db-wal`、`*.db-shm`）按来源目录分别复制到临时目录下的独立子目录，保证同名文件及其 WAL/SHM 不会跨目录错配；
+3. 把 `ANTIGRAVITY_DATA_DIR` 设为这些快照目录的逗号列表，再运行 `ccusage`（ccusage 20.x 支持多路径）；
 4. 在 `finally` 中精确还原所有动过的环境变量，并递归删除快照。
 
-数据不会离开本机，也不会残留隐私数据库。其他来源由 ccusage 自身识别，所以 Claude Code、Gemini CLI、Copilot 等会自动恢复。
+数据不会离开本机，也不会残留隐私数据库。其他来源由 ccusage 自身识别，所以 Claude Code、Gemini CLI、Copilot 等会被正常发现。
 
 ## 环境要求
 
@@ -48,7 +48,9 @@ ccusage-all --since 2026-11-01
 ccusage-all antigravity daily    # 任意 ccusage 子命令都会透传
 ```
 
-无参数等价于 `daily`；以 `-` 开头的选项（如 `--json`、`--since`）默认作用于 `daily`；`--help`、`--version` 和显式子命令原样透传。
+无参数等价于 `daily`；以 `-` 开头的选项（如 `--json`、`--since`）默认作用于 `daily`；`--help`/`--version`（以及 `-h`/`-V`）和显式子命令原样透传；`-v`、`-r` 等其他短选项会保留为 `daily` 的选项，避免被 PowerShell 截胡。
+
+测试在 CI 中同时跑 Windows PowerShell 5.1 和 PowerShell 7。
 
 ## 测试与 CI
 

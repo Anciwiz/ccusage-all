@@ -10,13 +10,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run tests (Windows PowerShell)
+      - name: Run tests (Windows PowerShell 5.1)
         shell: powershell
+        run: .\tests\run-tests.ps1
+
+      - name: Run tests (PowerShell 7)
+        shell: pwsh
         run: .\tests\run-tests.ps1
 
       - name: PSScriptAnalyzer (errors only)
         shell: powershell
         run: |
-          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
-          $issues = Invoke-ScriptAnalyzer -Path .\ccusage-all.ps1 -Severity Error
-          if ($issues) { $issues | Format-Table | Out-String | Write-Host; exit 1 }
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          }
+          $issues = @()
+          $issues += Invoke-ScriptAnalyzer -Path .\ccusage-all.ps1 -Severity Error
+          $issues += Invoke-ScriptAnalyzer -Path .\tests\run-tests.ps1 -Severity Error
+          if ($issues) {
+            $issues | Format-Table | Out-String | Write-Host
+            exit 1
+          }
