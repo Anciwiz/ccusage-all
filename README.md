@@ -11,8 +11,8 @@ It exists because on Windows the Antigravity hub keeps its SQLite conversation d
 `ccusage` 20.x honors `ANTIGRAVITY_DATA_DIR`, and that variable **replaces** the default Antigravity roots instead of adding to them. The wrapper:
 
 1. discovers every Antigravity data root (`~/.gemini/antigravity*/conversations`, `~/.config/antigravity/conversations`, plus any `ANTIGRAVITY_DATA_DIR` the user already set; user-supplied roots are **merged** with the discovered defaults, never dropped);
-2. copies the full SQLite set (`*.db`, `*.db-wal`, `*.db-shm`) into **one temporary directory per source root**, so same-named files and their WAL/SHM pairs never get mixed across roots; a root with any unreadable member is excluded as a whole rather than fed to ccusage half-copied;
-3. points `ANTIGRAVITY_DATA_DIR` at the comma-joined list of those snapshot roots and runs `ccusage` (ccusage 20.x accepts multiple roots);
+2. copies the full SQLite set (`*.db`, `*.db-wal`, `*.db-shm`) into **one temporary directory per source root**, so same-named files and their WAL/SHM pairs never get mixed across roots; a database family (`<stem>.db` + `-wal` + `-shm`) with any unreadable member is excluded as a whole, while healthy families in the same root are kept;
+3. points `ANTIGRAVITY_DATA_DIR` at the comma-joined list of those snapshot roots and runs `ccusage` (ccusage 20.x accepts multiple roots). If every discovered source failed to copy, it points `ccusage` at an isolated empty root so it does **not** fall back to the locked originals;
 4. restores every environment variable it touched and attempts to delete the snapshots in a `finally` block. If a file is still locked and the snapshot cannot be removed, the wrapper prints the leftover path to stderr instead of hiding it.
 
 No data leaves the machine, and no private database is left behind. Every other source is detected by ccusage itself, so Claude Code, Gemini CLI, Copilot and friends are picked up automatically.

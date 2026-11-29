@@ -174,7 +174,8 @@ try {
     Assert-That ($LASTEXITCODE -eq 2) "cmd passes exit code 2"
     Remove-Item Env:CCUSAGE_EXIT -ErrorAction SilentlyContinue
 
-    # 5. locked database excludes the root and warns
+    # 5. a locked database family is excluded but healthy families in the
+    #    same source root are still snapshotted (per-family exclusion).
     $locked = Join-Path $ant "locked.db"
     Set-Content -LiteralPath $locked -Value "locked" -NoNewline
     $handle = [System.IO.File]::Open($locked, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
@@ -185,9 +186,13 @@ try {
         Remove-Item -LiteralPath $locked -Force -ErrorAction SilentlyContinue
     }
     $text = ($out -join "`n")
-    Assert-That ($text -match "Skipped 1") "locked file reports 'Skipped 1'"
-    Assert-That ($text -match "1 source root") "locked file reports the excluded root"
-    Assert-That (-not (Test-Path -LiteralPath (Join-Path $root "ag-locked"))) "no partial snapshot for excluded root"
+    Assert-That ($text -match "skipped 1 locked or unreadable") "locked file reports skipped count"
+    Assert-That ($text -match "1 database famil") "locked file reports the excluded family"
+    # The healthy family "a" must still be present in the snapshot root.
+    $rootLines = @(Get-Content -LiteralPath $rootsFile | Where-Object { $_ })
+    Assert-That ($rootLines.Count -eq 1) "one snapshot root survives"
+    $names = @(Names-Of $rootLines[0])
+    Assert-That (($names -join ",") -eq "a.db,a.db-shm,a.db-wal") "healthy family kept while locked family dropped"
 
     # 6. two roots with same DB name are kept apart (no WAL mix)
     $r1 = Join-Path $root "r1"
@@ -206,11 +211,32 @@ try {
     Assert-That ($rootLines.Count -eq 2) "two user roots produce two snapshots"
     $r1Names = @(Names-Of $rootLines[0])
     $r2Names = @(Names-Of $rootLines[1])
-    Assert-That (($r1Names -join ",") -eq "same.db,same.db-wal") "root1 keeps its WAL pair"
-    Assert-That (($r2Names -join ",") -eq "same.db") "root2 keeps only its own db"
-    $hashes = @()
-    foreach ($line in $rootLines) { $hashes += $line.Split("|")[2] }
-    Assert-That ($hashes[0] -ne $hashes[1]) "same-named databases are not overwritten"
+    # HashSet enumeration order is not guaranteed, so identify roots by content.
+    $lineWithWal = $null
+    $lineNoWal = $null
+    foreach ($line in $rootLines) {
+        if ($line -match "same\.db-wal") { $lineWithWal = $line } else { $lineNoWal = $line }
+    }
+    Assert-That ($null -ne $lineWithWal) "one snapshot contains the WAL pair"
+    Assert-That ($null -ne $lineNoWal) "the other snapshot has only the db"
+    $withWalNames = @(Names-Of $lineWithWal)
+    $noWalNames = @(Names-Of $lineNoWal)
+    Assert-That (($withWalNames -join ",") -eq "same.db,same.db-wal") "root with WAL keeps its pair"
+    Assert-That (($noWalNames -join ",") -eq "same.db") "root without WAL keeps only its own db"
+    # Verify each snapshot's same.db hash matches its distinct source content.
+    $srcOne = (Get-FileHash -LiteralPath (Join-Path $r1 "conversations\same.db") -Algorithm SHA256).Hash.Substring(0, 8)
+    $srcTwo = (Get-FileHash -LiteralPath (Join-Path $r2 "conversations\same.db") -Algorithm SHA256).Hash.Substring(0, 8)
+    Assert-That ($srcOne -ne $srcTwo) "two same-named DBs have different source content"
+    $snapHashes = @()
+    foreach ($line in $rootLines) {
+        $parts = @($line.Split("|"))
+        if ($parts.Count -lt 3) { continue }
+        $h = @($parts[2].Split(",") | Where-Object { $_ -match "^same\.db=" })
+        foreach ($item in $h) { $snapHashes += ($item -replace "^same\.db=", "") }
+    }
+    $snapHashes = @($snapHashes | Sort-Object)
+    $srcSorted = @($srcOne, $srcTwo) | Sort-Object
+    Assert-That (($snapHashes -join ",") -eq ($srcSorted -join ",")) "snapshot db hashes match distinct sources"
     Assert-That ([Environment]::GetEnvironmentVariable("ANTIGRAVITY_DATA_DIR", "Process") -eq ($r1 + "," + $r2)) "user ANTIGRAVITY_DATA_DIR restored"
     Remove-Item Env:ANTIGRAVITY_DATA_DIR -ErrorAction SilentlyContinue
     $env:USERPROFILE = $fakeHome
@@ -241,6 +267,41 @@ try {
     Assert-That ($text -notmatch "ERROR:") "native stderr did not trigger the wrapper catch"
     Assert-That ((Temp-Roots).Count -eq 0) "temp cleaned after native failure"
     $env:PATH = $savedPath
+
+    # 9b. when every source fails, ANTIGRAVITY_DATA_DIR must point at an
+    #     isolated empty root, not fall back to the locked originals.
+    $onlyLocked = Join-Path $root "onlylocked"
+    New-Item -ItemType Directory -Force -Path (Join-Path $onlyLocked ".gemini\antigravity-cli\conversations") | Out-Null
+    Set-Content -LiteralPath (Join-Path $onlyLocked ".gemini\antigravity-cli\conversations\only.db") -Value "locked" -NoNewline
+    $env:USERPROFILE = $onlyLocked
+    $env:HOME = $onlyLocked
+    $h2 = [System.IO.File]::Open((Join-Path $onlyLocked ".gemini\antigravity-cli\conversations\only.db"), [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+    try {
+        $out = Invoke-Script @()
+    } finally {
+        $h2.Close()
+    }
+    $agDir = (Get-Content -LiteralPath $agFile -Raw).Trim()
+    Assert-That ($agDir -match "empty") "isolated empty root used instead of falling back"
+    # The empty root must expose no snapshot files to ccusage.
+    $rootLines = @(Get-Content -LiteralPath $rootsFile | Where-Object { $_ })
+    $allNames = @()
+    foreach ($line in $rootLines) { $allNames += @(Names-Of $line) }
+    Assert-That ($allNames.Count -eq 0) "no snapshot files when the only source is locked"
+    $env:USERPROFILE = $fakeHome
+    $env:HOME = $fakeHome
+    Remove-Item -LiteralPath $onlyLocked -Recurse -Force -ErrorAction SilentlyContinue
+
+    # 9c. single snapshot root under a comma-containing temp path still warns.
+    $commaTmp = Join-Path $root "tmp,withcomma"
+    New-Item -ItemType Directory -Force -Path $commaTmp | Out-Null
+    $env:TMP = $commaTmp
+    $env:TEMP = $commaTmp
+    $out = Invoke-Script @()
+    $text = ($out -join "`n")
+    Assert-That ($text -match "contains a comma") "comma temp path warns"
+    $env:TMP = $tmp
+    $env:TEMP = $tmp
 
     # 10. empty conversations directory does not warn or fail
     $emptyHome = Join-Path $root "emptyhome"
