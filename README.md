@@ -1,5 +1,7 @@
 # ccusage-all
 
+[中文说明](README.zh-CN.md) · [English](#ccusage-all)
+
 A tiny Windows wrapper that makes [ccusage](https://github.com/ccusage/ccusage) report **all four** local coding-agent sources in one table — including Antigravity, whose SQLite conversation databases are locked by the running Antigravity background process on Windows.
 
 ```
