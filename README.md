@@ -5,9 +5,12 @@
 
 [中文说明](README.zh-CN.md)
 
-A tiny Windows wrapper around [ccusage](https://github.com/ccusage/ccusage) that reports **every local coding-agent source ccusage supports** in one table — Antigravity, Claude Code, Codex, DeepSeek Harness, OpenCode, Gemini CLI and the rest.
+A tiny Windows wrapper for running [ccusage](https://github.com/ccusage/ccusage) inside **sandboxed coding agents** (such as DeepSeek Harness or Codex), where Antigravity's WAL-mode SQLite databases cannot be opened in place under a read-only/restricted home sandbox.
 
-It exists because on Windows the Antigravity hub keeps its SQLite conversation databases open, so `ccusage antigravity` fails with `skipped N inputs (unreadable)`.
+## When you need it
+
+- **In a normal (non-sandboxed) Windows terminal**, running `ccusage daily` directly already aggregates every source — including Antigravity — without this wrapper. You do not need it there.
+- **Inside a sandboxed coding agent**, the home directory is read-only. SQLite in WAL mode still needs write access to the `-shm` file even for a read-only open, so `ccusage` fails with `WARN antigravity: skipped N inputs (unreadable)`. This wrapper copies the databases into a writable temporary directory and points `ccusage` at that snapshot.
 
 ## Why it works
 
@@ -51,7 +54,9 @@ ccusage-all --since 2026-11-01
 ccusage-all antigravity daily    # any ccusage subcommand is passed through
 ```
 
-No argument means `daily`; a leading option such as `--json` or `--since` is applied to `daily`; `--help`/`--version` (and `-h`/`-V`) and any explicit subcommand are forwarded as-is. Other short flags such as `-v` or `-r` are kept as `daily` options so PowerShell never swallows them.
+No argument means `daily`; a leading option such as `--json` or `--since` is applied to `daily`; `--help`/`--version` (and `-h`/`-V`/`-v`) and any explicit subcommand are forwarded as-is. Other short flags such as `-r` are kept as `daily` options so PowerShell never swallows them.
+
+The snapshot directory is chosen in this order: `CCUSAGE_ALL_TMPDIR` if set, otherwise the system temp path, otherwise a `tmp/` directory beside the script when the sandbox denies writes to the system temp path.
 
 The test suite runs under both Windows PowerShell 5.1 and PowerShell 7 in CI.
 

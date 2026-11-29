@@ -153,7 +153,7 @@ try {
         @{ Args = @("--help"); Expect = "--help" },
         @{ Args = @("-h"); Expect = "-h" },
         @{ Args = @("-V"); Expect = "-V" },
-        @{ Args = @("-v"); Expect = "daily -v" },
+        @{ Args = @("-v"); Expect = "-v" },
         @{ Args = @("-r"); Expect = "daily -r" },
         @{ Args = @("weekly"); Expect = "weekly" },
         @{ Args = @("antigravity", "daily"); Expect = "antigravity daily" }
@@ -330,6 +330,45 @@ try {
     & $cmd weekly *>&1 | Out-Null
     Assert-That ($LASTEXITCODE -eq 0) "cmd normal run exits 0"
     Assert-That ((Get-Content -LiteralPath $argsFile -Raw).Trim() -eq "weekly") "cmd passes weekly through"
+
+    # 13. CCUSAGE_ALL_TMPDIR overrides the system temp location
+    $customTmp = Join-Path $root "custom-tmp"
+    New-Item -ItemType Directory -Force -Path $customTmp | Out-Null
+    $env:CCUSAGE_ALL_TMPDIR = $customTmp
+    $out = Invoke-Script @()
+    $agDir = (Get-Content -LiteralPath $agFile -Raw).Trim()
+    Assert-That ($agDir.StartsWith($customTmp, [System.StringComparison]::OrdinalIgnoreCase)) "CCUSAGE_ALL_TMPDIR is honored"
+    Assert-That ((Get-ChildItem -LiteralPath $customTmp -Directory -Filter "ccusage-all-*" -ErrorAction SilentlyContinue).Count -eq 0) "custom tmp dir cleaned"
+    Remove-Item Env:CCUSAGE_ALL_TMPDIR -ErrorAction SilentlyContinue
+
+    # 14. sandbox fallback: when %TEMP% is not writable, snapshot goes under
+    #     the script directory's tmp/ instead.
+    $badTmp = Join-Path $root "readonly-tmp"
+    New-Item -ItemType Directory -Force -Path $badTmp | Out-Null
+    $env:TMP = $badTmp
+    $env:TEMP = $badTmp
+    # Point the script's own PSScriptRoot tmp at a controlled location by
+    # invoking with a writable-but-not-the-system-temp path blocked. Instead of
+    # fighting ACLs, simulate by making TMP point at a file (not a directory),
+    # which forces GetTempPath + probe to fail.
+    $blockFile = Join-Path $root "not-a-dir"
+    Set-Content -LiteralPath $blockFile -Value "x" -NoNewline
+    $env:TMP = $blockFile
+    $env:TEMP = $blockFile
+    $out = Invoke-Script @()
+    $agDir = (Get-Content -LiteralPath $agFile -Raw).Trim()
+    Assert-That ($agDir -match "tmp" ) "fallback uses a tmp/ directory"
+    Assert-That (-not $agDir.StartsWith($blockFile, [System.StringComparison]::OrdinalIgnoreCase)) "fallback does not use the blocked temp"
+    $env:TMP = $tmp
+    $env:TEMP = $tmp
+    # Clean up any fallback tmp/ dir created under the script directory.
+    $scriptTmp = Join-Path $scriptDir "tmp"
+    if (Test-Path -LiteralPath $scriptTmp) {
+        Get-ChildItem -LiteralPath $scriptTmp -Directory -Filter "ccusage-all-*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        if (-not (Get-ChildItem -LiteralPath $scriptTmp -Force -ErrorAction SilentlyContinue)) {
+            Remove-Item -LiteralPath $scriptTmp -Force -ErrorAction SilentlyContinue
+        }
+    }
 } finally {
     foreach ($name in $saved.Keys) {
         [Environment]::SetEnvironmentVariable($name, $saved[$name], "Process")

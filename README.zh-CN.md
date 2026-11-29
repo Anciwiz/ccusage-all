@@ -2,9 +2,12 @@
 
 [English README](README.md)
 
-一个 Windows 小工具：让 [ccusage](https://github.com/ccusage/ccusage) 在一次报告里汇总它支持的**全部本地编码 Agent 来源**——Antigravity、Claude Code、Codex、DeepSeek Harness、OpenCode、Gemini CLI 等。
+一个轻量级 Windows 包装脚本：用于在**沙箱化智能体**（如 DeepSeek Harness、Codex 等）内运行 [ccusage](https://github.com/ccusage/ccusage)，解决沙箱环境下 Antigravity 的 SQLite WAL 数据库无法原地读取的问题。
 
-它存在的原因是：Windows 下 Antigravity 后台进程会一直占用 SQLite 会话数据库，导致 `ccusage antigravity` 报 `skipped N inputs (unreadable)`。
+## 什么时候需要它
+
+- **在普通非沙箱 Windows 终端里**，直接运行 `ccusage daily` 就能正常汇总全部来源（包括 Antigravity），**不需要本脚本**。
+- **在沙箱化智能体内**，家目录是只读的。SQLite 在 WAL 模式下即使只读打开，也仍需要对同目录的 `-shm` 文件有写权限，于是 `ccusage` 报 `WARN antigravity: skipped N inputs (unreadable)`。本脚本把数据库复制到可写临时目录，再让 `ccusage` 读这份快照。
 
 ## 原理
 
@@ -48,7 +51,9 @@ ccusage-all --since 2026-11-01
 ccusage-all antigravity daily    # 任意 ccusage 子命令都会透传
 ```
 
-无参数等价于 `daily`；以 `-` 开头的选项（如 `--json`、`--since`）默认作用于 `daily`；`--help`/`--version`（以及 `-h`/`-V`）和显式子命令原样透传；`-v`、`-r` 等其他短选项会保留为 `daily` 的选项，避免被 PowerShell 截胡。
+无参数等价于 `daily`；以 `-` 开头的选项（如 `--json`、`--since`）默认作用于 `daily`；`--help`/`--version`（以及 `-h`/`-V`/`-v`）和显式子命令原样透传；`-r` 等其他短选项会保留为 `daily` 的选项，避免被 PowerShell 截胡。
+
+快照目录按以下顺序选择：先看 `CCUSAGE_ALL_TMPDIR`（若设置），否则用系统临时目录，若沙箱禁止写系统临时目录则回退到脚本所在目录下的 `tmp/`。
 
 测试在 CI 中同时跑 Windows PowerShell 5.1 和 PowerShell 7。
 

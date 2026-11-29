@@ -1,10 +1,11 @@
 # ccusage-all.ps1
 # Run ccusage against a read-only snapshot of Antigravity's SQLite databases.
 #
-# Why: on Windows the Antigravity hub keeps its conversation databases open,
-# so ccusage cannot read them in place. ANTIGRAVITY_DATA_DIR is honored by
-# ccusage and replaces the default Antigravity roots, so we point it at
-# temporary per-root snapshots instead of faking the whole home directory.
+# Why: inside a sandboxed coding agent the home directory is read-only, so
+# Antigravity's WAL-mode SQLite databases cannot be opened in place (SQLite
+# needs write access to the -shm file even for read-only opens). ANTIGRAVITY_DATA_DIR
+# is honored by ccusage and replaces the default Antigravity roots, so we point
+# it at a writable temporary snapshot instead of faking the whole home directory.
 #
 # Compatible with Windows PowerShell 5.1. Keep this file pure ASCII.
 
@@ -25,7 +26,7 @@ if ($args.Count -eq 0) {
     $cmdArgs = @("daily")
 } else {
     $first = [string]$args[0]
-    if ($first -cin @("-h", "--help", "-V", "--version")) {
+    if ($first -cin @("-h", "--help", "-v", "-V", "--version")) {
         $cmdArgs = $args
     } elseif ($first.StartsWith("-")) {
         $cmdArgs = @("daily") + $args
@@ -50,8 +51,27 @@ function Add-Dir($path) {
 }
 
 try {
-    $tempRoot = [System.IO.Path]::GetTempPath()
-    $work = Join-Path $tempRoot ("ccusage-all-" + [guid]::NewGuid().ToString("N"))
+    # Pick a writable temp root: explicit override first, then the system temp
+    # path, then a fallback to a tmp/ dir beside this script when a strict
+    # workspace sandbox denies writes to the system temp path.
+    $tmpBase = $null
+    if ($env:CCUSAGE_ALL_TMPDIR) {
+        $tmpBase = $env:CCUSAGE_ALL_TMPDIR
+    } else {
+        $sysTemp = [System.IO.Path]::GetTempPath()
+        $probe = Join-Path $sysTemp ("ccusage-all-probe-" + [guid]::NewGuid().ToString("N"))
+        try {
+            # A file-write probe is more reliable than New-Item -Force, which
+            # can swallow errors when the parent path is not a real directory.
+            [System.IO.Directory]::CreateDirectory($sysTemp) | Out-Null
+            [System.IO.File]::WriteAllText($probe, "x")
+            [System.IO.File]::Delete($probe)
+            $tmpBase = $sysTemp
+        } catch {
+            $tmpBase = Join-Path $PSScriptRoot "tmp"
+        }
+    }
+    $work = Join-Path $tmpBase ("ccusage-all-" + [guid]::NewGuid().ToString("N"))
 
     $dirs = New-Object System.Collections.Generic.HashSet[string] ([System.StringComparer]::OrdinalIgnoreCase)
     $snapRoots = New-Object System.Collections.Generic.List[string]
