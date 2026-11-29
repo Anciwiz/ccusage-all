@@ -1,2 +1,7 @@
 @echo off
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ccusage-all.ps1" %*
+setlocal
+set "PS=powershell"
+where pwsh >nul 2>nul
+if not errorlevel 1 set "PS=pwsh"
+"%PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0ccusage-all.ps1" %*
+exit /b %ERRORLEVEL%

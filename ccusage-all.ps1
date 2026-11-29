@@ -1,48 +1,230 @@
 # ccusage-all.ps1
-# Report Codex / DeepSeek Harness / OpenCode / Antigravity usage in one ccusage run.
-# Antigravity's SQLite databases are locked by its background hub on Windows,
-# so this wrapper copies them into a temporary home before reading.
+# Run ccusage against a read-only snapshot of Antigravity's SQLite databases.
 #
-# Usage:
-#   .\ccusage-all.ps1
-#   .\ccusage-all.ps1 --json
-#   .\ccusage-all.ps1 --since 2026-11-01
-
-param(
-  [Parameter(ValueFromRemainingArguments = $true)]
-  [string[]]$Rest
-)
+# Why: on Windows the Antigravity hub keeps its conversation databases open,
+# so ccusage cannot read them in place. ANTIGRAVITY_DATA_DIR is honored by
+# ccusage and replaces the default Antigravity roots, so we point it at
+# temporary per-root snapshots instead of faking the whole home directory.
+#
+# Compatible with Windows PowerShell 5.1. Keep this file pure ASCII.
 
 $ErrorActionPreference = "Stop"
 
 if (-not (Get-Command ccusage -ErrorAction SilentlyContinue)) {
-  Write-Error "ccusage not found. Install it first: npm install -g ccusage"
-  exit 1
+    [Console]::Error.WriteLine("ccusage not found. Install it first: npm install -g ccusage")
+    exit 1
 }
 
-$root = Split-Path -Parent $PSScriptRoot
 $realHome = $env:USERPROFILE
-$workHome = Join-Path $root "tmp\ccusage-home"
+if (-not $realHome) { $realHome = $env:HOME }
 
-$pairs = @(
-  @{ Src = Join-Path $realHome ".gemini\antigravity-cli\conversations"; Dst = Join-Path $workHome ".gemini\antigravity-cli\conversations" },
-  @{ Src = Join-Path $realHome ".gemini\antigravity\conversations"; Dst = Join-Path $workHome ".gemini\antigravity\conversations" }
-)
-
-foreach ($p in $pairs) {
-  if (Test-Path $p.Src) {
-    New-Item -ItemType Directory -Force -Path $p.Dst | Out-Null
-    Copy-Item (Join-Path $p.Src "*.db") $p.Dst -Force -ErrorAction SilentlyContinue
-  }
+# Route arguments. --all is accepted for compatibility but every detected
+# agent is already included by default in ccusage 20.x.
+$cmdArgs = @()
+if ($args.Count -eq 0) {
+    $cmdArgs = @("daily")
+} else {
+    $first = [string]$args[0]
+    if ($first -cin @("-h", "--help", "-V", "--version")) {
+        $cmdArgs = $args
+    } elseif ($first.StartsWith("-")) {
+        $cmdArgs = @("daily") + $args
+    } else {
+        $cmdArgs = $args
+    }
 }
 
-$env:USERPROFILE = $workHome
-$env:HOME = $workHome
-$env:HOMEDRIVE = ""
-$env:HOMEPATH = ""
-$env:CODEX_HOME = Join-Path $realHome ".codex"
-$env:DSH_HOME = Join-Path $realHome ".dsh"
-$env:XDG_DATA_HOME = Join-Path $realHome ".local\share"
-$env:DO_NOT_TRACK = "1"
+$oldAg = [Environment]::GetEnvironmentVariable("ANTIGRAVITY_DATA_DIR", "Process")
+$oldDnt = [Environment]::GetEnvironmentVariable("DO_NOT_TRACK", "Process")
+$work = $null
+$code = 0
 
-& ccusage daily --all @Rest
+function Add-Dir($path) {
+    if (-not $path) { return }
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) { return }
+    $full = [System.IO.Path]::GetFullPath($path)
+    # Only trim the trailing separator when it is not a drive root ("C:\").
+    $driveRoot = ($full.Length -eq 3 -and $full[1] -eq ":")
+    if (-not $driveRoot) { $full = $full.TrimEnd("\", "/") }
+    [void]$dirs.Add($full)
+}
+
+try {
+    $tempRoot = [System.IO.Path]::GetTempPath()
+    $work = Join-Path $tempRoot ("ccusage-all-" + [guid]::NewGuid().ToString("N"))
+
+    $dirs = New-Object System.Collections.Generic.HashSet[string] ([System.StringComparer]::OrdinalIgnoreCase)
+    $snapRoots = New-Object System.Collections.Generic.List[string]
+    $dirErrors = 0
+
+    # User-provided ANTIGRAVITY_DATA_DIR uses ccusage's comma-separated syntax.
+    # Snapshot those roots too instead of dropping them.
+    if ($oldAg) {
+        foreach ($p in $oldAg.Split(",")) {
+            $p = $p.Trim()
+            if (-not $p) { continue }
+            if (Test-Path -LiteralPath (Join-Path $p "conversations") -PathType Container) {
+                Add-Dir (Join-Path $p "conversations")
+            } else {
+                Add-Dir $p
+            }
+        }
+    }
+
+    # Dynamic discovery: antigravity, antigravity-cli, antigravity-ide, ...
+    if ($realHome) {
+        $gemini = Join-Path $realHome ".gemini"
+        if (Test-Path -LiteralPath $gemini -PathType Container) {
+            $agDirs = @()
+            try {
+                $agDirs = @(Get-ChildItem -LiteralPath $gemini -Directory -Filter "antigravity*" -ErrorAction Stop)
+            } catch {
+                $dirErrors++
+                [Console]::Error.WriteLine("could not list " + $gemini + " (" + $_.Exception.Message + ")")
+            }
+            foreach ($d in $agDirs) {
+                $c = Join-Path $d.FullName "conversations"
+                if (Test-Path -LiteralPath $c -PathType Container) { Add-Dir $c }
+            }
+        }
+        $alt = Join-Path $realHome ".config\antigravity\conversations"
+        if (Test-Path -LiteralPath $alt -PathType Container) { Add-Dir $alt }
+    }
+
+    $failedFiles = 0
+    $failedRoots = 0
+    $skippedDbs = 0
+    $index = 0
+
+    foreach ($dir in $dirs) {
+        $snap = Join-Path $work ("ag-" + $index)
+        $conv = Join-Path $snap "conversations"
+        New-Item -ItemType Directory -Force -Path $conv | Out-Null
+        $index++
+
+        $items = @()
+        try {
+            $items = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction Stop)
+        } catch {
+            $dirErrors++
+            [Console]::Error.WriteLine("could not list " + $dir + " (" + $_.Exception.Message + ")")
+            Remove-Item -LiteralPath $snap -Recurse -Force -ErrorAction SilentlyContinue
+            continue
+        }
+
+        # Group files by SQLite database family: <stem>.db, <stem>.db-wal, <stem>.db-shm.
+        $families = @{}
+        foreach ($f in $items) {
+            if ($f.Name -notmatch "\.(db|db-wal|db-shm)$") { continue }
+            $stem = $f.Name -replace "\.(db|db-wal|db-shm)$", ""
+            if (-not $families.ContainsKey($stem)) { $families[$stem] = @() }
+            $families[$stem] += $f
+        }
+
+        if ($families.Count -eq 0) {
+            Remove-Item -LiteralPath $snap -Recurse -Force -ErrorAction SilentlyContinue
+            continue
+        }
+
+        # Copy each database family atomically: if any member fails, drop the
+        # whole family (and only that family) to avoid feeding ccusage an
+        # incomplete .db/.db-wal/.db-shm set.
+        $rootKept = $false
+        foreach ($stem in $families.Keys) {
+            $familyOk = $true
+            $copiedNow = @()
+            foreach ($f in $families[$stem]) {
+                try {
+                    Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $conv $f.Name) -Force -ErrorAction Stop
+                    $copiedNow += $f.Name
+                } catch {
+                    $familyOk = $false
+                    $failedFiles++
+                    [Console]::Error.WriteLine("could not copy " + $f.FullName + " (" + $_.Exception.Message + ")")
+                }
+            }
+            if ($familyOk) {
+                $rootKept = $true
+            } else {
+                $skippedDbs++
+                foreach ($n in $copiedNow) {
+                    Remove-Item -LiteralPath (Join-Path $conv $n) -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+
+        if ($rootKept) {
+            [void]$snapRoots.Add($snap)
+        } else {
+            $failedRoots++
+            Remove-Item -LiteralPath $snap -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($failedFiles -gt 0) {
+        Write-Warning ("skipped " + $failedFiles + " locked or unreadable file(s) across " + $skippedDbs + " database family(ies); those databases are excluded.")
+    }
+    if ($dirErrors -gt 0) {
+        Write-Warning ("could not read " + $dirErrors + " Antigravity source directory(ies); usage may be incomplete.")
+    }
+
+    if ($snapRoots.Count -gt 0) {
+        if ($work.Contains(",")) {
+            Write-Warning "snapshot path contains a comma; set TMP/TEMP to a comma-free location."
+        }
+        [Environment]::SetEnvironmentVariable("ANTIGRAVITY_DATA_DIR", ($snapRoots -join ","), "Process")
+    } elseif ($failedRoots -gt 0 -or $dirErrors -gt 0) {
+        # Some sources were discovered but nothing could be copied. Point
+        # ccusage at an isolated empty root so it does not fall back to the
+        # locked originals. ccusage 20.x treats ANTIGRAVITY_DATA_DIR as a
+        # replacement, so this keeps Antigravity empty instead of re-reading it.
+        $empty = Join-Path $work "empty"
+        New-Item -ItemType Directory -Force -Path (Join-Path $empty "conversations") | Out-Null
+        [Environment]::SetEnvironmentVariable("ANTIGRAVITY_DATA_DIR", $empty, "Process")
+    }
+    if ([string]::IsNullOrEmpty($oldDnt)) {
+        [Environment]::SetEnvironmentVariable("DO_NOT_TRACK", "1", "Process")
+    }
+
+    # PS 5.1 turns native stderr into a terminating error when the caller
+    # redirects it and ErrorActionPreference is Stop. Relax it around the call.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & ccusage @cmdArgs
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($null -eq $code) { $code = 0 }
+} catch {
+    [Console]::Error.WriteLine("ERROR: " + $_.Exception.Message)
+    $code = 1
+} finally {
+    # Restore environment variables exactly. On PowerShell 7 passing $null to
+    # SetEnvironmentVariable leaves an empty string behind, so delete the
+    # variable explicitly when its original value was undefined.
+    if ($null -eq $oldAg) {
+        Remove-Item Env:ANTIGRAVITY_DATA_DIR -ErrorAction SilentlyContinue
+    } else {
+        [Environment]::SetEnvironmentVariable("ANTIGRAVITY_DATA_DIR", $oldAg, "Process")
+    }
+    if ($null -eq $oldDnt) {
+        Remove-Item Env:DO_NOT_TRACK -ErrorAction SilentlyContinue
+    } else {
+        [Environment]::SetEnvironmentVariable("DO_NOT_TRACK", $oldDnt, "Process")
+    }
+    if ($work -and (Test-Path -LiteralPath $work)) {
+        $removed = $false
+        for ($attempt = 1; $attempt -le 3 -and -not $removed; $attempt++) {
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $work)) { $removed = $true }
+            else { Start-Sleep -Milliseconds 150 }
+        }
+        if (-not $removed) {
+            Write-Warning ("could not remove snapshot directory; it may still contain private database copies: " + $work)
+        }
+    }
+}
+
+exit $code
