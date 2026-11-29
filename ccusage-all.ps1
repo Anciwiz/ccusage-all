@@ -201,8 +201,19 @@ try {
     [Console]::Error.WriteLine("ERROR: " + $_.Exception.Message)
     $code = 1
 } finally {
-    [Environment]::SetEnvironmentVariable("ANTIGRAVITY_DATA_DIR", $oldAg, "Process")
-    [Environment]::SetEnvironmentVariable("DO_NOT_TRACK", $oldDnt, "Process")
+    # Restore environment variables exactly. On PowerShell 7 passing $null to
+    # SetEnvironmentVariable leaves an empty string behind, so delete the
+    # variable explicitly when its original value was undefined.
+    if ($null -eq $oldAg) {
+        Remove-Item Env:ANTIGRAVITY_DATA_DIR -ErrorAction SilentlyContinue
+    } else {
+        [Environment]::SetEnvironmentVariable("ANTIGRAVITY_DATA_DIR", $oldAg, "Process")
+    }
+    if ($null -eq $oldDnt) {
+        Remove-Item Env:DO_NOT_TRACK -ErrorAction SilentlyContinue
+    } else {
+        [Environment]::SetEnvironmentVariable("DO_NOT_TRACK", $oldDnt, "Process")
+    }
     if ($work -and (Test-Path -LiteralPath $work)) {
         $removed = $false
         for ($attempt = 1; $attempt -le 3 -and -not $removed; $attempt++) {
