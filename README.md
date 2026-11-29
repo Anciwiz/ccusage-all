@@ -1,5 +1,8 @@
 # ccusage-all
 
+[![CI](https://github.com/Anciwiz/ccusage-all/actions/workflows/ci.yml/badge.svg)](https://github.com/Anciwiz/ccusage-all/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/Anciwiz/ccusage-all)](https://github.com/Anciwiz/ccusage-all/releases)
+
 [中文说明](README.zh-CN.md)
 
 A tiny Windows wrapper around [ccusage](https://github.com/ccusage/ccusage) that reports **every local coding-agent source ccusage supports** in one table — Antigravity, Claude Code, Codex, DeepSeek Harness, OpenCode, Gemini CLI and the rest.
