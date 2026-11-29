@@ -1,0 +1,6 @@
+tmp/
+.DS_Store
+Thumbs.db
+*.db
+*.db-wal
+*.db-shm

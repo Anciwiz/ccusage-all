@@ -2,43 +2,68 @@
 
 [English README](README.md)
 
-一个 Windows 小工具：让 [ccusage](https://github.com/ccusage/ccusage) 在一次报告里同时统计 **Codex、DeepSeek Harness、OpenCode、Antigravity** 四个来源。它主要解决 Antigravity 在 Windows 上的一个坑——会话数据库被后台进程锁住，导致 `ccusage antigravity` 报 `skipped 6 inputs (unreadable)`。
+一个 Windows 小工具：让 [ccusage](https://github.com/ccusage/ccusage) 在一次报告里汇总它支持的**全部本地编码 Agent 来源**——Antigravity、Claude Code、Codex、DeepSeek Harness、OpenCode、Gemini CLI 等。
 
-## 为什么需要它
+它存在的原因是：Windows 下 Antigravity 后台进程会一直占用 SQLite 会话数据库，导致 `ccusage antigravity` 报 `skipped N inputs (unreadable)`。
 
-`ccusage` 本身能自动识别多个编码 Agent，但在 Windows 上，Antigravity 的后台进程会一直占用 `conversation_summaries.db` 和每个会话的 SQLite 文件，`ccusage` 直接读取会失败。
+## 原理
 
-这个包装脚本做了三件事：
+`ccusage` 20.x 会读取 `ANTIGRAVITY_DATA_DIR`，而且这个变量是**覆盖**默认 Antigravity 路径，不是追加。包装脚本因此：
 
-1. 把 `~/.gemini/antigravity*/conversations/*.db` 复制到临时家目录（只读快照）；
-2. 把 `CODEX_HOME`、`DSH_HOME`、`XDG_DATA_HOME` 指回真实位置，保证 Codex / DeepSeek Harness / OpenCode 仍能被找到；
-3. 在合并后的环境里执行 `ccusage daily --all`。
+1. 动态发现所有 Antigravity 数据目录（`~/.gemini/antigravity*/conversations`、`~/.config/antigravity/conversations`，以及用户已设置的 `ANTIGRAVITY_DATA_DIR`）；
+2. 把完整的 SQLite 文件集（`*.db`、`*.db-wal`、`*.db-shm`）复制到系统临时目录下的唯一子目录，保证 WAL 里尚未 checkpoint 的最新数据不丢；
+3. 把 `ANTIGRAVITY_DATA_DIR` 指向这份快照，再运行 `ccusage`；
+4. 在 `finally` 中精确还原所有动过的环境变量，并递归删除快照。
 
-所有数据都留在本机，不会上传；复制出来的数据库放在脚本目录下的 `tmp/` 里。
+数据不会离开本机，也不会残留隐私数据库。其他来源由 ccusage 自身识别，所以 Claude Code、Gemini CLI、Copilot 等会自动恢复。
 
 ## 环境要求
 
-- Windows 10/11，PowerShell 5.1+
+- Windows 10/11，Windows PowerShell 5.1+（装了 PowerShell 7 会自动优先使用）
 - Node.js 18+
 - 先安装 ccusage：`npm install -g ccusage`（实测 20.1.2）
-- 可选：本机装有 Codex、DeepSeek Harness、OpenCode、Antigravity
+
+## 安装
+
+```powershell
+git clone https://github.com/Anciwiz/ccusage-all.git
+```
+
+把克隆下来的目录加入 `PATH`，或把 `ccusage-all.cmd`、`ccusage-all.ps1` 复制到一个已在 `PATH` 中的目录。之后即可：
+
+```powershell
+ccusage-all
+```
 
 ## 用法
 
 ```powershell
-.\ccusage-all.cmd                  # 按天汇总四个来源
-.\ccusage-all.cmd --since 2026-11-01
-.\ccusage-all.cmd --json
+ccusage-all                      # 按天汇总全部来源
+ccusage-all monthly
+ccusage-all weekly
+ccusage-all session
+ccusage-all blocks
+ccusage-all --json
+ccusage-all --since 2026-11-01
+ccusage-all antigravity daily    # 任意 ccusage 子命令都会透传
 ```
 
-额外参数会原样传给 `ccusage daily`。
+无参数等价于 `daily`；以 `-` 开头的选项（如 `--json`、`--since`）默认作用于 `daily`；`--help`、`--version` 和显式子命令原样透传。
+
+## 测试与 CI
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
+```
+
+测试会构造假的用户目录与桩 `ccusage`，检查：快照位置与清理、WAL 文件是否完整复制、锁定文件是否给出警告、环境变量是否零泄漏、参数路由、退出码透传。GitHub Actions 在 `windows-latest` 上运行该测试，并执行 PSScriptAnalyzer（仅错误级）。
 
 ## 注意事项
 
 - 报告里的 `Cost` 是**按 API 列表价折算的参考值**，不是包月订阅的实际扣费，只适合比较用量强度，别当账单。
-- Antigravity 读的是数据库快照，刚跑完的任务要等下一次运行才会出现。
-- ChatGPT Plus、Google AI Pro、OpenCode Go 的**剩余额度**没有任何公开接口可以读；ccusage 只能统计“用了多少”，剩余额度请去各家控制台看。
-- 脚本默认设置 `DO_NOT_TRACK=1`，关闭 ccusage 的可选遥测。
+- Antigravity 读的是启动时生成的快照，运行期间刚结束的任务会在下一次运行出现。
+- ChatGPT Plus、Google AI Pro、OpenCode Go 的**剩余额度**没有公开接口可以读，请去各家控制台看；ccusage 只能统计“用了多少”。
+- 仅在 `DO_NOT_TRACK` 未定义时默认设为 `1`，结束后恢复原值。
 
 ## 许可证
 

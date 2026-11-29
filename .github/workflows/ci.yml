@@ -1,0 +1,22 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run tests (Windows PowerShell)
+        shell: powershell
+        run: .\tests\run-tests.ps1
+
+      - name: PSScriptAnalyzer (errors only)
+        shell: powershell
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $issues = Invoke-ScriptAnalyzer -Path .\ccusage-all.ps1 -Severity Error
+          if ($issues) { $issues | Format-Table | Out-String | Write-Host; exit 1 }
