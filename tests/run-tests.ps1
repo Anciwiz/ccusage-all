@@ -28,16 +28,26 @@ Set-Content -LiteralPath (Join-Path $ant "a.db") -Value "db" -NoNewline
 Set-Content -LiteralPath (Join-Path $ant "a.db-wal") -Value "wal" -NoNewline
 Set-Content -LiteralPath (Join-Path $ant "a.db-shm") -Value "shm" -NoNewline
 
+# Save the caller environment before injecting anything.
+$saved = @{}
+foreach ($name in @("USERPROFILE", "HOME", "ANTIGRAVITY_DATA_DIR", "DO_NOT_TRACK", "TMP", "TEMP", "PATH",
+                    "CCUSAGE_ARGS_FILE", "CCUSAGE_AG_FILE", "CCUSAGE_AG_EXIST", "CCUSAGE_DNT_FILE",
+                    "CCUSAGE_FILES", "CCUSAGE_ROOTS_FILE", "CCUSAGE_EXIT")) {
+    $saved[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
+}
+
 $argsFile = Join-Path $root "args.txt"
 $agFile = Join-Path $root "agdir.txt"
 $agExist = Join-Path $root "agexist.txt"
 $dntFile = Join-Path $root "dnt.txt"
 $filesFile = Join-Path $root "files.txt"
+$rootsFile = Join-Path $root "roots.txt"
 $env:CCUSAGE_ARGS_FILE = $argsFile
 $env:CCUSAGE_AG_FILE = $agFile
 $env:CCUSAGE_AG_EXIST = $agExist
 $env:CCUSAGE_DNT_FILE = $dntFile
 $env:CCUSAGE_FILES = $filesFile
+$env:CCUSAGE_ROOTS_FILE = $rootsFile
 
 $stub = @'
 param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest)
@@ -48,27 +58,37 @@ if ($env:ANTIGRAVITY_DATA_DIR -and (Test-Path -LiteralPath $env:ANTIGRAVITY_DATA
     Set-Content -LiteralPath $env:CCUSAGE_AG_EXIST -Value "exists"
 }
 $names = @()
+$rootLines = @()
 $ag = [string]$env:ANTIGRAVITY_DATA_DIR
 if ($ag) {
     foreach ($p in $ag.Split(",")) {
         $c = Join-Path $p "conversations"
         if (Test-Path -LiteralPath $c) {
-            $names += @(Get-ChildItem -LiteralPath $c -File | ForEach-Object { $_.Name })
+            $files = @(Get-ChildItem -LiteralPath $c -File)
+            $fileNames = @($files | ForEach-Object { $_.Name })
+            $hashes = @($files | ForEach-Object { $_.Name + "=" + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.Substring(0, 8) })
+            $names += $fileNames
+            $rootLines += ($p + "|" + ($fileNames -join ",") + "|" + ($hashes -join ","))
         }
     }
 }
 Set-Content -LiteralPath $env:CCUSAGE_FILES -Value ($names -join ",")
+Set-Content -LiteralPath $env:CCUSAGE_ROOTS_FILE -Value ($rootLines -join "`n")
 if ($env:CCUSAGE_EXIT) { exit [int]$env:CCUSAGE_EXIT }
 exit 0
 '@
 Set-Content -LiteralPath (Join-Path $bin "ccusage.ps1") -Value $stub -Encoding ASCII
 
-# Save and override the environment the script is expected to use.
-$saved = @{}
-foreach ($name in @("USERPROFILE", "HOME", "ANTIGRAVITY_DATA_DIR", "DO_NOT_TRACK", "TMP", "TEMP", "PATH",
-                    "CCUSAGE_ARGS_FILE", "CCUSAGE_AG_FILE", "CCUSAGE_AG_EXIST", "CCUSAGE_DNT_FILE", "CCUSAGE_FILES", "CCUSAGE_EXIT")) {
-    $saved[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
-}
+# A native .cmd stub that writes to stderr and exits 2, for the PS 5.1 path.
+$binNative = Join-Path $root "bin-native"
+New-Item -ItemType Directory -Force -Path $binNative | Out-Null
+$nativeStub = @"
+@echo off
+echo native-stderr 1>&2
+exit /b 2
+"@
+Set-Content -LiteralPath (Join-Path $binNative "ccusage.cmd") -Value $nativeStub -Encoding ASCII
+
 $env:USERPROFILE = $fakeHome
 $env:HOME = $fakeHome
 $env:TMP = $tmp
@@ -79,7 +99,7 @@ Remove-Item Env:DO_NOT_TRACK -ErrorAction SilentlyContinue
 Remove-Item Env:CCUSAGE_EXIT -ErrorAction SilentlyContinue
 
 function Reset-Results {
-    foreach ($f in @($argsFile, $agFile, $agExist, $dntFile, $filesFile)) {
+    foreach ($f in @($argsFile, $agFile, $agExist, $dntFile, $filesFile, $rootsFile)) {
         Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
     }
 }
@@ -91,6 +111,11 @@ function Invoke-Script([object[]]$scriptArgs) {
 function Temp-Roots {
     return @(Get-ChildItem -LiteralPath $tmp -Directory -Filter "ccusage-all-*" -ErrorAction SilentlyContinue)
 }
+function Names-Of($line) {
+    $parts = $line.Split("|")
+    if ($parts.Count -lt 2) { return @() }
+    return @($parts[1].Split(",") | Where-Object { $_ })
+}
 
 try {
     # 1. snapshot under system temp, complete WAL set, cleaned afterwards
@@ -100,13 +125,15 @@ try {
     $agDir = (Get-Content -LiteralPath $agFile -Raw).Trim()
     Assert-That ($agDir.StartsWith($tmp, [System.StringComparison]::OrdinalIgnoreCase)) "snapshot root is under TMP"
     Assert-That ((Get-Content -LiteralPath $agExist -Raw).Trim() -eq "exists") "snapshot exists while ccusage runs"
-    $files = Get-Content -LiteralPath $filesFile -Raw
-    Assert-That ($files -match "a\.db") "copied a.db"
-    Assert-That ($files -match "a\.db-wal") "copied a.db-wal"
-    Assert-That ($files -match "a\.db-shm") "copied a.db-shm"
+    $rootLines = @(Get-Content -LiteralPath $rootsFile | Where-Object { $_ })
+    Assert-That ($rootLines.Count -eq 1) "exactly one snapshot root for one source"
+    $names = @(Names-Of $rootLines[0])
+    Assert-That (($names -join ",") -eq "a.db,a.db-shm,a.db-wal") "exact SQLite file set copied"
     Assert-That (-not (Test-Path -LiteralPath $agDir)) "snapshot removed after exit"
     Assert-That ((Temp-Roots).Count -eq 0) "no ccusage-all temp dir left behind"
     Assert-That (-not (Test-Path -LiteralPath (Join-Path $scriptDir "tmp"))) "no tmp/ created in repo"
+    $parentTmp = Join-Path (Split-Path $scriptDir -Parent) "tmp"
+    Assert-That (-not (Test-Path -LiteralPath (Join-Path $parentTmp "ccusage-home"))) "no legacy tmp/ccusage-home in parent"
 
     # 2. environment does not leak
     $leak = $false
@@ -147,7 +174,7 @@ try {
     Assert-That ($LASTEXITCODE -eq 2) "cmd passes exit code 2"
     Remove-Item Env:CCUSAGE_EXIT -ErrorAction SilentlyContinue
 
-    # 5. locked database produces a warning, not silence
+    # 5. locked database excludes the root and warns
     $locked = Join-Path $ant "locked.db"
     Set-Content -LiteralPath $locked -Value "locked" -NoNewline
     $handle = [System.IO.File]::Open($locked, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
@@ -158,19 +185,36 @@ try {
         Remove-Item -LiteralPath $locked -Force -ErrorAction SilentlyContinue
     }
     $text = ($out -join "`n")
-    Assert-That ($text -match "Skipped 1") "locked file triggers 'Skipped 1' warning"
+    Assert-That ($text -match "Skipped 1") "locked file reports 'Skipped 1'"
+    Assert-That ($text -match "1 source root") "locked file reports the excluded root"
+    Assert-That (-not (Test-Path -LiteralPath (Join-Path $root "ag-locked"))) "no partial snapshot for excluded root"
 
-    # 6. user ANTIGRAVITY_DATA_DIR (comma separated) is snapshotted and restored
-    $ua1 = Join-Path $root "ua1"
-    $ua2 = Join-Path $root "ua2"
-    New-Item -ItemType Directory -Force -Path (Join-Path $ua1 "conversations"), (Join-Path $ua2 "conversations") | Out-Null
-    Set-Content -LiteralPath (Join-Path $ua2 "conversations\b.db") -Value "db" -NoNewline
-    $env:ANTIGRAVITY_DATA_DIR = ($ua1 + "," + $ua2)
+    # 6. two roots with same DB name are kept apart (no WAL mix)
+    $r1 = Join-Path $root "r1"
+    $r2 = Join-Path $root "r2"
+    New-Item -ItemType Directory -Force -Path (Join-Path $r1 "conversations"), (Join-Path $r2 "conversations") | Out-Null
+    $noAgHome = Join-Path $root "noag"
+    New-Item -ItemType Directory -Force -Path $noAgHome | Out-Null
+    $env:USERPROFILE = $noAgHome
+    $env:HOME = $noAgHome
+    Set-Content -LiteralPath (Join-Path $r1 "conversations\same.db") -Value "content-one" -NoNewline
+    Set-Content -LiteralPath (Join-Path $r2 "conversations\same.db") -Value "content-two" -NoNewline
+    Set-Content -LiteralPath (Join-Path $r1 "conversations\same.db-wal") -Value "wal-one" -NoNewline
+    $env:ANTIGRAVITY_DATA_DIR = ($r1 + "," + $r2)
     $out = Invoke-Script @()
-    $files = Get-Content -LiteralPath $filesFile -Raw
-    Assert-That ($files -match "b\.db") "user ANTIGRAVITY_DATA_DIR directories are snapshotted"
-    Assert-That ([Environment]::GetEnvironmentVariable("ANTIGRAVITY_DATA_DIR", "Process") -eq ($ua1 + "," + $ua2)) "user ANTIGRAVITY_DATA_DIR restored"
+    $rootLines = @(Get-Content -LiteralPath $rootsFile | Where-Object { $_ })
+    Assert-That ($rootLines.Count -eq 2) "two user roots produce two snapshots"
+    $r1Names = @(Names-Of $rootLines[0])
+    $r2Names = @(Names-Of $rootLines[1])
+    Assert-That (($r1Names -join ",") -eq "same.db,same.db-wal") "root1 keeps its WAL pair"
+    Assert-That (($r2Names -join ",") -eq "same.db") "root2 keeps only its own db"
+    $hashes = @()
+    foreach ($line in $rootLines) { $hashes += $line.Split("|")[2] }
+    Assert-That ($hashes[0] -ne $hashes[1]) "same-named databases are not overwritten"
+    Assert-That ([Environment]::GetEnvironmentVariable("ANTIGRAVITY_DATA_DIR", "Process") -eq ($r1 + "," + $r2)) "user ANTIGRAVITY_DATA_DIR restored"
     Remove-Item Env:ANTIGRAVITY_DATA_DIR -ErrorAction SilentlyContinue
+    $env:USERPROFILE = $fakeHome
+    $env:HOME = $fakeHome
 
     # 7. DO_NOT_TRACK=0 is respected
     $env:DO_NOT_TRACK = "0"
@@ -188,7 +232,17 @@ try {
     Assert-That ($code -eq 1) "missing ccusage exits 1"
     Assert-That ((Temp-Roots).Count -eq 0) "no temp dir when ccusage is missing"
 
-    # 9. empty conversations directory does not warn or fail
+    # 9. native stderr + non-zero exit under PS 5.1 must not abort the wrapper
+    $env:PATH = $binNative + ";" + $saved["PATH"]
+    $out = Invoke-Script @()
+    $text = ($out -join "`n")
+    Assert-That ($LASTEXITCODE -eq 2) "native stderr stub exit code 2 is preserved"
+    Assert-That ($text -match "native-stderr") "native stderr is visible to the caller"
+    Assert-That ($text -notmatch "ERROR:") "native stderr did not trigger the wrapper catch"
+    Assert-That ((Temp-Roots).Count -eq 0) "temp cleaned after native failure"
+    $env:PATH = $savedPath
+
+    # 10. empty conversations directory does not warn or fail
     $emptyHome = Join-Path $root "emptyhome"
     New-Item -ItemType Directory -Force -Path (Join-Path $emptyHome ".gemini\antigravity-cli\conversations") | Out-Null
     $env:USERPROFILE = $emptyHome
@@ -199,7 +253,7 @@ try {
     $env:USERPROFILE = $fakeHome
     $env:HOME = $fakeHome
 
-    # 10. no Antigravity directory at all
+    # 11. no Antigravity directory at all
     $noneHome = Join-Path $root "nonehome"
     New-Item -ItemType Directory -Force -Path $noneHome | Out-Null
     $env:USERPROFILE = $noneHome
@@ -210,7 +264,7 @@ try {
     $env:USERPROFILE = $fakeHome
     $env:HOME = $fakeHome
 
-    # 11. cmd entry point with normal arguments
+    # 12. cmd entry point with normal arguments
     Reset-Results
     & $cmd weekly *>&1 | Out-Null
     Assert-That ($LASTEXITCODE -eq 0) "cmd normal run exits 0"

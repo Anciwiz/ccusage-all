@@ -10,10 +10,10 @@
 
 `ccusage` 20.x 会读取 `ANTIGRAVITY_DATA_DIR`，而且这个变量是**覆盖**默认 Antigravity 路径，不是追加。包装脚本因此：
 
-1. 动态发现所有 Antigravity 数据目录（`~/.gemini/antigravity*/conversations`、`~/.config/antigravity/conversations`，以及用户已设置的 `ANTIGRAVITY_DATA_DIR`）；
-2. 把完整的 SQLite 文件集（`*.db`、`*.db-wal`、`*.db-shm`）按来源目录分别复制到临时目录下的独立子目录，保证同名文件及其 WAL/SHM 不会跨目录错配；
+1. 动态发现所有 Antigravity 数据目录（`~/.gemini/antigravity*/conversations`、`~/.config/antigravity/conversations`，以及用户已设置的 `ANTIGRAVITY_DATA_DIR`；用户指定的目录会与默认目录**合并**，不会被丢弃）；
+2. 把完整的 SQLite 文件集（`*.db`、`*.db-wal`、`*.db-shm`）按来源目录分别复制到临时目录下的独立子目录，保证同名文件及其 WAL/SHM 不会跨目录错配；某个来源只要有一个文件读不了，就整体排除该来源，不会把复制了一半的库交给 ccusage；
 3. 把 `ANTIGRAVITY_DATA_DIR` 设为这些快照目录的逗号列表，再运行 `ccusage`（ccusage 20.x 支持多路径）；
-4. 在 `finally` 中精确还原所有动过的环境变量，并递归删除快照。
+4. 在 `finally` 中精确还原所有动过的环境变量，并尝试递归删除快照；如果文件仍被占用导致删除失败，会向 stderr 输出残留路径，而不是静默掩盖。
 
 数据不会离开本机，也不会残留隐私数据库。其他来源由 ccusage 自身识别，所以 Claude Code、Gemini CLI、Copilot 等会被正常发现。
 
