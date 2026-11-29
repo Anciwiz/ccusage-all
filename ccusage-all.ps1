@@ -22,12 +22,14 @@ if (-not $realHome) { $realHome = $env:HOME }
 # Route arguments. --all is accepted for compatibility but every detected
 # agent is already included by default in ccusage 20.x.
 $cmdArgs = @()
+$isPassthrough = $false
 if ($args.Count -eq 0) {
     $cmdArgs = @("daily")
 } else {
     $first = [string]$args[0]
     if ($first -cin @("-h", "--help", "-v", "-V", "--version")) {
         $cmdArgs = $args
+        $isPassthrough = $true
     } elseif ($first.StartsWith("-")) {
         $cmdArgs = @("daily") + $args
     } else {
@@ -43,7 +45,11 @@ $code = 0
 function Add-Dir($path) {
     if (-not $path) { return }
     if (-not (Test-Path -LiteralPath $path -PathType Container)) { return }
-    $full = [System.IO.Path]::GetFullPath($path)
+    try {
+        $full = (Resolve-Path -LiteralPath $path -ErrorAction Stop).ProviderPath
+    } catch {
+        return
+    }
     # Only trim the trailing separator when it is not a drive root ("C:\").
     $driveRoot = ($full.Length -eq 3 -and $full[1] -eq ":")
     if (-not $driveRoot) { $full = $full.TrimEnd("\", "/") }
@@ -51,12 +57,14 @@ function Add-Dir($path) {
 }
 
 try {
+    if (-not $isPassthrough) {
     # Pick a writable temp root: explicit override first, then the system temp
     # path, then a fallback to a tmp/ dir beside this script when a strict
     # workspace sandbox denies writes to the system temp path.
     $tmpBase = $null
-    if ($env:CCUSAGE_ALL_TMPDIR) {
-        $tmpBase = $env:CCUSAGE_ALL_TMPDIR
+    $overrideTmp = $env:CCUSAGE_ALL_TMPDIR
+    if (-not [string]::IsNullOrWhiteSpace($overrideTmp)) {
+        $tmpBase = $overrideTmp.Trim()
     } else {
         $sysTemp = [System.IO.Path]::GetTempPath()
         $probe = Join-Path $sysTemp ("ccusage-all-probe-" + [guid]::NewGuid().ToString("N"))
@@ -65,11 +73,48 @@ try {
             # can swallow errors when the parent path is not a real directory.
             [System.IO.Directory]::CreateDirectory($sysTemp) | Out-Null
             [System.IO.File]::WriteAllText($probe, "x")
-            [System.IO.File]::Delete($probe)
+            try {
+                [System.IO.File]::Delete($probe)
+            } catch {
+                # A lingering probe file is harmless; a delete failure must not
+                # mark an otherwise writable temp path as unusable.
+            }
             $tmpBase = $sysTemp
         } catch {
-            $tmpBase = Join-Path $PSScriptRoot "tmp"
+            if ($PSScriptRoot) {
+                # Fallback beside the script; probe it the same way so a
+                # read-only script directory fails with a useful hint instead
+                # of an opaque New-Item error later.
+                $fallback = Join-Path $PSScriptRoot "tmp"
+                $fprobe = Join-Path $fallback ("ccusage-all-probe-" + [guid]::NewGuid().ToString("N"))
+                try {
+                    [System.IO.Directory]::CreateDirectory($fallback) | Out-Null
+                    [System.IO.File]::WriteAllText($fprobe, "x")
+                    try { [System.IO.File]::Delete($fprobe) } catch { }
+                    $tmpBase = $fallback
+                } catch {
+                    [Console]::Error.WriteLine("script directory is not writable either; set CCUSAGE_ALL_TMPDIR to a writable, comma-free path")
+                    $code = 1
+                    exit $code
+                }
+            } else {
+                [Console]::Error.WriteLine("could not determine a writable temp directory; set CCUSAGE_ALL_TMPDIR to a writable, comma-free path")
+                $code = 1
+                exit $code
+            }
         }
+    }
+    # A comma in the snapshot path would be split by ccusage's comma-separated
+    # ANTIGRAVITY_DATA_DIR syntax, silently dropping usage. Avoid it up front;
+    # if the fallback script-directory path still contains one, fail loudly.
+    if ($tmpBase.Contains(",")) {
+        if (-not [string]::IsNullOrWhiteSpace($overrideTmp)) {
+            [Console]::Error.WriteLine("CCUSAGE_ALL_TMPDIR contains a comma; set it to a comma-free path")
+        } else {
+            [Console]::Error.WriteLine("temp path contains a comma; set CCUSAGE_ALL_TMPDIR to a comma-free path")
+        }
+        $code = 1
+        exit $code
     }
     $work = Join-Path $tmpBase ("ccusage-all-" + [guid]::NewGuid().ToString("N"))
 
@@ -77,9 +122,11 @@ try {
     $snapRoots = New-Object System.Collections.Generic.List[string]
     $dirErrors = 0
 
-    # User-provided ANTIGRAVITY_DATA_DIR uses ccusage's comma-separated syntax.
-    # Snapshot those roots too instead of dropping them.
     if ($oldAg) {
+        # Explicit ANTIGRAVITY_DATA_DIR overrides discovery, matching ccusage's
+        # replacement semantics. Snapshot only those roots; do not scan the
+        # default .gemini locations, or an isolation/empty override would be
+        # silently polluted by the machine's real data.
         foreach ($p in $oldAg.Split(",")) {
             $p = $p.Trim()
             if (-not $p) { continue }
@@ -89,10 +136,8 @@ try {
                 Add-Dir $p
             }
         }
-    }
-
-    # Dynamic discovery: antigravity, antigravity-cli, antigravity-ide, ...
-    if ($realHome) {
+    } elseif ($realHome) {
+        # Dynamic discovery: antigravity, antigravity-cli, antigravity-ide, ...
         $gemini = Join-Path $realHome ".gemini"
         if (Test-Path -LiteralPath $gemini -PathType Container) {
             $agDirs = @()
@@ -182,16 +227,13 @@ try {
     }
 
     if ($failedFiles -gt 0) {
-        Write-Warning ("skipped " + $failedFiles + " locked or unreadable file(s) across " + $skippedDbs + " database family(ies); those databases are excluded.")
+        [Console]::Error.WriteLine("WARNING: skipped " + $failedFiles + " locked or unreadable file(s) across " + $skippedDbs + " database family(ies); those databases are excluded.")
     }
     if ($dirErrors -gt 0) {
-        Write-Warning ("could not read " + $dirErrors + " Antigravity source directory(ies); usage may be incomplete.")
+        [Console]::Error.WriteLine("WARNING: could not read " + $dirErrors + " Antigravity source directory(ies); usage may be incomplete.")
     }
 
     if ($snapRoots.Count -gt 0) {
-        if ($work.Contains(",")) {
-            Write-Warning "snapshot path contains a comma; set TMP/TEMP to a comma-free location."
-        }
         [Environment]::SetEnvironmentVariable("ANTIGRAVITY_DATA_DIR", ($snapRoots -join ","), "Process")
     } elseif ($failedRoots -gt 0 -or $dirErrors -gt 0) {
         # Some sources were discovered but nothing could be copied. Point
@@ -205,6 +247,7 @@ try {
     if ([string]::IsNullOrEmpty($oldDnt)) {
         [Environment]::SetEnvironmentVariable("DO_NOT_TRACK", "1", "Process")
     }
+    } # end if (-not $isPassthrough)
 
     # PS 5.1 turns native stderr into a terminating error when the caller
     # redirects it and ErrorActionPreference is Stop. Relax it around the call.
@@ -234,15 +277,23 @@ try {
     } else {
         [Environment]::SetEnvironmentVariable("DO_NOT_TRACK", $oldDnt, "Process")
     }
-    if ($work -and (Test-Path -LiteralPath $work)) {
+    if ($work -and (Test-Path -LiteralPath $work -ErrorAction SilentlyContinue)) {
         $removed = $false
         for ($attempt = 1; $attempt -le 3 -and -not $removed; $attempt++) {
             Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
             if (-not (Test-Path -LiteralPath $work)) { $removed = $true }
-            else { Start-Sleep -Milliseconds 150 }
+            elseif ($attempt -lt 3) { Start-Sleep -Milliseconds 150 }
         }
         if (-not $removed) {
-            Write-Warning ("could not remove snapshot directory; it may still contain private database copies: " + $work)
+            [Console]::Error.WriteLine("WARNING: could not remove snapshot directory; it may still contain private database copies: " + $work)
+        }
+        # If the fallback created an empty tmp/ beside the script, remove it.
+        if ($tmpBase -and (Test-Path -LiteralPath $tmpBase) -and $tmpBase -eq (Join-Path $PSScriptRoot "tmp")) {
+            try {
+                if (-not (Get-ChildItem -LiteralPath $tmpBase -Force -ErrorAction Stop | Select-Object -First 1)) {
+                    Remove-Item -LiteralPath $tmpBase -Force -ErrorAction SilentlyContinue
+                }
+            } catch { }
         }
     }
 }

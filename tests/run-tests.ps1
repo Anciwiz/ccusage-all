@@ -31,6 +31,7 @@ Set-Content -LiteralPath (Join-Path $ant "a.db-shm") -Value "shm" -NoNewline
 # Save the caller environment before injecting anything.
 $saved = @{}
 foreach ($name in @("USERPROFILE", "HOME", "ANTIGRAVITY_DATA_DIR", "DO_NOT_TRACK", "TMP", "TEMP", "PATH",
+                    "CCUSAGE_ALL_TMPDIR",
                     "CCUSAGE_ARGS_FILE", "CCUSAGE_AG_FILE", "CCUSAGE_AG_EXIST", "CCUSAGE_DNT_FILE",
                     "CCUSAGE_FILES", "CCUSAGE_ROOTS_FILE", "CCUSAGE_EXIT")) {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
@@ -105,7 +106,18 @@ function Reset-Results {
 }
 function Invoke-Script([object[]]$scriptArgs) {
     Reset-Results
-    $out = & $script @scriptArgs *>&1
+    # The wrapper writes diagnostics to [Console]::Error (real process stderr),
+    # which PowerShell's *>&1 stream merge does not capture in-process. Redirect
+    # it to a StringWriter so tests can assert on those messages.
+    $sw = New-Object System.IO.StringWriter
+    $oldErr = [Console]::Error
+    [Console]::SetError($sw)
+    try {
+        $out = & $script @scriptArgs *>&1
+    } finally {
+        [Console]::SetError($oldErr)
+    }
+    $script:consoleErr = $sw.ToString()
     return ,@($out)
 }
 function Temp-Roots {
@@ -161,8 +173,14 @@ try {
     foreach ($case in $cases) {
         $out = Invoke-Script $case.Args
         $actual = (Get-Content -LiteralPath $argsFile -Raw).Trim()
-        Assert-That ($actual -eq $case.Expect) ("routes " + ($case.Args -join " ") + " -> " + $case.Expect)
+        Assert-That ($actual -ceq $case.Expect) ("routes " + ($case.Args -join " ") + " -> " + $case.Expect)
     }
+
+    # 3b. help/version passthrough must not build a snapshot or override
+    #     ANTIGRAVITY_DATA_DIR (short-circuit before any temp/copy work).
+    $out = Invoke-Script @("--version")
+    Assert-That ([string]::IsNullOrEmpty((Get-Content -LiteralPath $agFile -Raw).Trim())) "passthrough does not set ANTIGRAVITY_DATA_DIR"
+    Assert-That ((Temp-Roots).Count -eq 0) "passthrough creates no temp snapshot"
 
     # 4. exit code passthrough (.ps1 and .cmd) and cleanup after failure
     $env:CCUSAGE_EXIT = "2"
@@ -185,7 +203,7 @@ try {
         $handle.Close()
         Remove-Item -LiteralPath $locked -Force -ErrorAction SilentlyContinue
     }
-    $text = ($out -join "`n")
+    $text = ($out -join "`n") + "`n" + $script:consoleErr
     Assert-That ($text -match "skipped 1 locked or unreadable") "locked file reports skipped count"
     Assert-That ($text -match "1 database famil") "locked file reports the excluded family"
     # The healthy family "a" must still be present in the snapshot root.
@@ -242,6 +260,21 @@ try {
     $env:USERPROFILE = $fakeHome
     $env:HOME = $fakeHome
 
+    # 6b. explicit ANTIGRAVITY_DATA_DIR overrides discovery: even when the
+    #     home still contains the default Antigravity data, only the explicit
+    #     roots are snapshotted (matching ccusage's replacement semantics).
+    $overrideOnly = Join-Path $root "override-only"
+    New-Item -ItemType Directory -Force -Path (Join-Path $overrideOnly "conversations") | Out-Null
+    Set-Content -LiteralPath (Join-Path $overrideOnly "conversations\explicit.db") -Value "explicit" -NoNewline
+    # $fakeHome still has .gemini\antigravity-cli\conversations\a.db from setup.
+    $env:ANTIGRAVITY_DATA_DIR = $overrideOnly
+    $out = Invoke-Script @()
+    $rootLines = @(Get-Content -LiteralPath $rootsFile | Where-Object { $_ })
+    Assert-That ($rootLines.Count -eq 1) "explicit override produces exactly one snapshot root"
+    $names = @(Names-Of $rootLines[0])
+    Assert-That (($names -join ",") -eq "explicit.db") "explicit override excludes discovered default roots"
+    Remove-Item Env:ANTIGRAVITY_DATA_DIR -ErrorAction SilentlyContinue
+
     # 7. DO_NOT_TRACK=0 is respected
     $env:DO_NOT_TRACK = "0"
     $out = Invoke-Script @()
@@ -292,14 +325,17 @@ try {
     $env:HOME = $fakeHome
     Remove-Item -LiteralPath $onlyLocked -Recurse -Force -ErrorAction SilentlyContinue
 
-    # 9c. single snapshot root under a comma-containing temp path still warns.
+    # 9c. a comma-containing temp path must fail loudly (ccusage splits
+    #     ANTIGRAVITY_DATA_DIR on commas, so a comma path would silently drop
+    #     usage). Verify exit 1 and the CCUSAGE_ALL_TMPDIR hint on stderr.
     $commaTmp = Join-Path $root "tmp,withcomma"
     New-Item -ItemType Directory -Force -Path $commaTmp | Out-Null
     $env:TMP = $commaTmp
     $env:TEMP = $commaTmp
     $out = Invoke-Script @()
-    $text = ($out -join "`n")
-    Assert-That ($text -match "contains a comma") "comma temp path warns"
+    $text = ($out -join "`n") + "`n" + $script:consoleErr
+    Assert-That ($LASTEXITCODE -eq 1) "comma temp path fails with exit 1"
+    Assert-That ($text -match "comma-free path") "comma temp path hints CCUSAGE_ALL_TMPDIR"
     $env:TMP = $tmp
     $env:TEMP = $tmp
 
@@ -343,10 +379,6 @@ try {
 
     # 14. sandbox fallback: when %TEMP% is not writable, snapshot goes under
     #     the script directory's tmp/ instead.
-    $badTmp = Join-Path $root "readonly-tmp"
-    New-Item -ItemType Directory -Force -Path $badTmp | Out-Null
-    $env:TMP = $badTmp
-    $env:TEMP = $badTmp
     # Point the script's own PSScriptRoot tmp at a controlled location by
     # invoking with a writable-but-not-the-system-temp path blocked. Instead of
     # fighting ACLs, simulate by making TMP point at a file (not a directory),
@@ -355,16 +387,29 @@ try {
     Set-Content -LiteralPath $blockFile -Value "x" -NoNewline
     $env:TMP = $blockFile
     $env:TEMP = $blockFile
+    # Record any pre-existing fallback dirs so cleanup only removes the ones
+    # this test creates (never a concurrent instance's snapshot).
+    $scriptTmp = Join-Path $scriptDir "tmp"
+    $preExisting = @{}
+    if (Test-Path -LiteralPath $scriptTmp) {
+        foreach ($d in @(Get-ChildItem -LiteralPath $scriptTmp -Directory -Filter "ccusage-all-*" -ErrorAction SilentlyContinue)) {
+            $preExisting[$d.Name] = $true
+        }
+    }
     $out = Invoke-Script @()
     $agDir = (Get-Content -LiteralPath $agFile -Raw).Trim()
-    Assert-That ($agDir -match "tmp" ) "fallback uses a tmp/ directory"
+    Assert-That ($agDir -match "tmp") "fallback uses a tmp/ directory"
     Assert-That (-not $agDir.StartsWith($blockFile, [System.StringComparison]::OrdinalIgnoreCase)) "fallback does not use the blocked temp"
     $env:TMP = $tmp
     $env:TEMP = $tmp
-    # Clean up any fallback tmp/ dir created under the script directory.
-    $scriptTmp = Join-Path $scriptDir "tmp"
+    # Remove only the fallback tmp/ dir created by this test, then drop the
+    # parent if it became empty.
     if (Test-Path -LiteralPath $scriptTmp) {
-        Get-ChildItem -LiteralPath $scriptTmp -Directory -Filter "ccusage-all-*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        foreach ($d in @(Get-ChildItem -LiteralPath $scriptTmp -Directory -Filter "ccusage-all-*" -ErrorAction SilentlyContinue)) {
+            if (-not $preExisting.ContainsKey($d.Name)) {
+                Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
         if (-not (Get-ChildItem -LiteralPath $scriptTmp -Force -ErrorAction SilentlyContinue)) {
             Remove-Item -LiteralPath $scriptTmp -Force -ErrorAction SilentlyContinue
         }
