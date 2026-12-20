@@ -32,7 +32,7 @@
 git clone https://github.com/Anciwiz/ccusage-all.git
 ```
 
-把克隆下来的目录加入 `PATH`，或把 `ccusage-all.cmd`、`ccusage-all.ps1` 复制到一个已在 `PATH` 中的目录。之后即可：
+把克隆下来的目录加入 `PATH`，或把 `ccusage-all.cmd`、`ccusage-all.ps1`、`ccusage-pricing.json` 复制到一个已在 `PATH` 中的目录。之后即可：
 
 ```powershell
 ccusage-all
@@ -55,6 +55,18 @@ ccusage-all antigravity daily    # 任意 ccusage 子命令都会透传
 
 快照目录按以下顺序选择：先看 `CCUSAGE_ALL_TMPDIR`（若设置），否则用系统临时目录，若沙箱禁止写系统临时目录则回退到脚本所在目录下的 `tmp/`。
 
+## 价格覆盖（ccusage-pricing.json）
+
+ccusage 内置价格表里缺少部分模型（目前是 `big-pickle` 与 `gemini-4-hydrogen-tiered-high`），不处理会把它们计成免费，并让 `--json` 输出 `unpricedModels`。
+
+脚本旁的 `ccusage-pricing.json`（UTF-8 无 BOM）通过 ccusage 的 `--config` 提供覆盖：只要你自己没传 `--config` / `--config=...`，包装脚本就会自动加上 `--config <该文件>`；你自己传了就以你的为准，不会重复追加。数值是按列表价估算的（`inputCostPerToken`、`outputCostPerToken`、`cacheReadInputTokenCost`），实际价格不同直接改这个文件即可。
+
+## 警告与 JSON 输出
+
+ccusage 的告警（例如某个模型缺少定价）写在 stderr。Windows PowerShell 5.1 在重定向 stderr（`2>&1`）时，会把原生 stderr 变成 `NativeCommandError` 噪音并冒出错误的非零退出码。包装脚本因此把 stdout 与 stderr 分开捕获：stdout 原样输出，stderr 的每一行加上 `[ccusage 提示] ` 前缀，作为提示重新发到 stdout。
+
+传入了 `--json`（或 `-j`）且退出码为 0 时，提示会被抑制，保证输出仍是可解析的 JSON。文本报告和失败退出时仍会显示提示，并保留 ccusage 的退出码。脚本自身的诊断（跳过锁定文件、快照警告、致命错误）仍然走 stderr。
+
 测试在 CI 中同时跑 Windows PowerShell 5.1 和 PowerShell 7。
 
 ## 测试与 CI
@@ -63,11 +75,11 @@ ccusage-all antigravity daily    # 任意 ccusage 子命令都会透传
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
 ```
 
-测试会构造假的用户目录与桩 `ccusage`，检查：快照位置与清理、WAL 文件是否完整复制、锁定文件是否给出警告、环境变量是否零泄漏、参数路由、退出码透传。GitHub Actions 在 `windows-latest` 上运行该测试，并执行 PSScriptAnalyzer（仅错误级）。
+测试会构造假的用户目录与桩 `ccusage`，检查：快照位置与清理、WAL 文件是否完整复制、锁定文件是否给出警告、环境变量是否零泄漏、参数路由、退出码透传、内置定价覆盖的注入（调用方自带 `--config` 时优先）、告警处理（文本模式带提示前缀、成功的 `--json`/`-j` 输出保持纯 JSON、失败时退出码保留）。GitHub Actions 在 `windows-latest` 上运行该测试，并执行 PSScriptAnalyzer（仅错误级）。
 
 ## 注意事项
 
-- 报告里的 `Cost` 是**按 API 列表价折算的参考值**，不是包月订阅的实际扣费，只适合比较用量强度，别当账单。
+- 报告里的 `Cost` 是**按 API 列表价折算的参考值**，不是包月订阅的实际扣费，只适合比较用量强度，别当账单；由 `ccusage-pricing.json` 覆盖的模型按该文件里的费率计算。
 - Antigravity 读的是启动时生成的快照，运行期间刚结束的任务会在下一次运行出现。
 - ChatGPT Plus、Google AI Pro、OpenCode Go 的**剩余额度**没有公开接口可以读，请去各家控制台看；ccusage 只能统计“用了多少”。
 - 仅在 `DO_NOT_TRACK` 未定义时默认设为 `1`，结束后恢复原值。

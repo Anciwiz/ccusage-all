@@ -1,0 +1,17 @@
+{
+  "$schema": "https://ccusage.com/config-schema.json",
+  "defaults": {
+    "pricingOverrides": {
+      "big-pickle": {
+        "inputCostPerToken": 0,
+        "outputCostPerToken": 0,
+        "cacheReadInputTokenCost": 0
+      },
+      "gemini-4-hydrogen-tiered-high": {
+        "inputCostPerToken": 1.5e-06,
+        "outputCostPerToken": 7.5e-06,
+        "cacheReadInputTokenCost": 7.5e-08
+      }
+    }
+  }
+}

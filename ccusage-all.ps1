@@ -7,6 +7,25 @@
 # is honored by ccusage and replaces the default Antigravity roots, so we point
 # it at a writable temporary snapshot instead of faking the whole home directory.
 #
+# Companion files (keep them beside this script):
+#   ccusage-pricing.json  pricing overrides for models missing from ccusage's
+#                         price table. It is passed with --config unless the
+#                         caller supplied --config/--config=... themselves.
+#   ccusage-all.cmd       cmd.exe entry point.
+# Without the pricing file, models such as big-pickle and
+# gemini-4-hydrogen-tiered-high are reported as unpriced/free and ccusage logs
+# "Missing pricing" warnings.
+#
+# Warnings: ccusage writes warnings to stderr. A Windows PowerShell 5.1 caller
+# that redirects stderr (for example "ccusage-all --json 2>&1 | Out-String")
+# would otherwise see NativeCommandError noise and a bogus non-zero status.
+# This wrapper captures ccusage's stdout and stderr separately, replays stdout
+# verbatim, and republishes stderr lines on stdout as notices prefixed with
+# "[ccusage <tip>] " (U+63D0 U+793A). When --json (or -j) is passed and the exit code is 0 the
+# notices are suppressed so the JSON output stays parseable. Notices are shown
+# for text output and for any failing run. Wrapper diagnostics (snapshot
+# warnings, fatal errors) still go to stderr.
+#
 # Compatible with Windows PowerShell 5.1. Keep this file pure ASCII.
 
 $ErrorActionPreference = "Stop"
@@ -37,6 +56,11 @@ if ($args.Count -eq 0) {
     }
 }
 
+# Notices use the same "[ccusage <tip>] " prefix (U+63D0 U+793A) as the local daily-report
+# wrapper. The two CJK code points are built from numeric values so the
+# script itself stays pure ASCII (safe for Windows PowerShell 5.1).
+$noticePrefix = "[ccusage " + [char]0x63D0 + [char]0x793A + "] "
+
 $oldAg = [Environment]::GetEnvironmentVariable("ANTIGRAVITY_DATA_DIR", "Process")
 $oldDnt = [Environment]::GetEnvironmentVariable("DO_NOT_TRACK", "Process")
 $work = $null
@@ -58,6 +82,25 @@ function Add-Dir($path) {
 
 try {
     if (-not $isPassthrough) {
+    # Bundled pricing overrides for models absent from ccusage's built-in
+    # price table. A caller-supplied --config wins; never pass two.
+    $pricingFile = Join-Path $PSScriptRoot "ccusage-pricing.json"
+    $pricingWarning = $null
+    $isJson = $false
+    $hasConfigArg = $false
+    foreach ($a in $cmdArgs) {
+        $s = [string]$a
+        if ($s -match '^--config(=|$)') { $hasConfigArg = $true }
+        if ($s -match '^(--json|-j)$') { $isJson = $true }
+    }
+    if (-not $hasConfigArg) {
+        if (Test-Path -LiteralPath $pricingFile -PathType Leaf) {
+            $cmdArgs = $cmdArgs + @("--config", $pricingFile)
+        } else {
+            $pricingWarning = "pricing overrides file not found at " + $pricingFile + "; models missing from ccusage's price table may be reported as free."
+        }
+    }
+
     # Pick a writable temp root: explicit override first, then the system temp
     # path, then a fallback to a tmp/ dir beside this script when a strict
     # workspace sandbox denies writes to the system temp path.
@@ -249,17 +292,49 @@ try {
     }
     } # end if (-not $isPassthrough)
 
-    # PS 5.1 turns native stderr into a terminating error when the caller
-    # redirects it and ErrorActionPreference is Stop. Relax it around the call.
+    # Resolve ccusage. Prefer the native .cmd shim over npm's .ps1 wrapper:
+    # the wrapper re-wraps inner node stderr into nested error records, which
+    # only adds noise. Use the .ps1 command when there is no sibling .cmd.
+    $ccCmd = Get-Command ccusage -ErrorAction SilentlyContinue | Select-Object -First 1
+    $ccPath = $null
+    if ($ccCmd) {
+        $ccPath = $ccCmd.Source
+        if (-not $ccPath) { $ccPath = $ccCmd.Path }
+        if (($ccCmd.CommandType -eq "ExternalScript") -and ($ccPath -like "*.ps1")) {
+            $sibling = $ccPath.Substring(0, $ccPath.Length - 4) + ".cmd"
+            if (Test-Path -LiteralPath $sibling -PathType Leaf) { $ccPath = $sibling }
+        }
+    }
+    if (-not $ccPath) { throw "ccusage could not be resolved" }
+
+    # PS 5.1 turns native stderr into ErrorRecord objects (or a terminating
+    # error with ErrorActionPreference Stop) when the caller redirects it.
+    # Relax ErrorActionPreference and merge stderr into the captured stream,
+    # then split it back apart: stdout is replayed verbatim and stderr lines
+    # are republished as notices on stdout.
+    $stderrLines = New-Object System.Collections.Generic.List[string]
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & ccusage @cmdArgs
+        $raw = & $ccPath @cmdArgs 2>&1
         $code = $LASTEXITCODE
+        foreach ($item in @($raw)) {
+            if ($item -is [System.Management.Automation.ErrorRecord]) {
+                foreach ($ln in ($item.Exception.Message -split "`r?`n")) {
+                    if ($ln.Trim().Length -gt 0) { $stderrLines.Add($ln.Trim()) }
+                }
+            } else {
+                Write-Output ([string]$item)
+            }
+        }
     } finally {
         $ErrorActionPreference = $prevEap
     }
     if ($null -eq $code) { $code = 0 }
+    if ((-not $isJson) -or ($code -ne 0)) {
+        if ($pricingWarning) { Write-Output ($noticePrefix + $pricingWarning) }
+        foreach ($ln in $stderrLines) { Write-Output ($noticePrefix + $ln) }
+    }
 } catch {
     [Console]::Error.WriteLine("ERROR: " + $_.Exception.Message)
     $code = 1

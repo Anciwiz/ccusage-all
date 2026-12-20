@@ -6,6 +6,9 @@ $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $PSScriptRoot
 $script = Join-Path $scriptDir "ccusage-all.ps1"
 $cmd = Join-Path $scriptDir "ccusage-all.cmd"
+$pricingCfg = Join-Path $scriptDir "ccusage-pricing.json"
+# Trailing arguments the wrapper appends when the caller did not pass --config.
+$cfgArgs = " --config " + $pricingCfg
 
 $failures = 0
 function Assert-That($condition, $message) {
@@ -90,6 +93,21 @@ exit /b 2
 "@
 Set-Content -LiteralPath (Join-Path $binNative "ccusage.cmd") -Value $nativeStub -Encoding ASCII
 
+# Native stubs that succeed with one JSON line on stdout and a warning on
+# stderr (plus a failing variant) for the notice / JSON-purity tests.
+$binWarn = Join-Path $root "bin-warn"
+$binWarnFail = Join-Path $root "bin-warn-fail"
+New-Item -ItemType Directory -Force -Path $binWarn, $binWarnFail | Out-Null
+$warnStub = @"
+@echo off
+echo {"totals":{"totalCost":0}}
+echo stderr-warning-line 1>&2
+exit /b 0
+"@
+Set-Content -LiteralPath (Join-Path $binWarn "ccusage.cmd") -Value $warnStub -Encoding ASCII
+$warnFailStub = $warnStub -replace 'exit /b 0', 'exit /b 3'
+Set-Content -LiteralPath (Join-Path $binWarnFail "ccusage.cmd") -Value $warnFailStub -Encoding ASCII
+
 $env:USERPROFILE = $fakeHome
 $env:HOME = $fakeHome
 $env:TMP = $tmp
@@ -133,7 +151,7 @@ try {
     # 1. snapshot under system temp, complete WAL set, cleaned afterwards
     $out = Invoke-Script @()
     Assert-That ($LASTEXITCODE -eq 0) "no-arg run exits 0"
-    Assert-That ((Get-Content -LiteralPath $argsFile -Raw).Trim() -eq "daily") "no args routes to daily"
+    Assert-That ((Get-Content -LiteralPath $argsFile -Raw).Trim() -eq ("daily" + $cfgArgs)) "no args routes to daily"
     $agDir = (Get-Content -LiteralPath $agFile -Raw).Trim()
     Assert-That ($agDir.StartsWith($tmp, [System.StringComparison]::OrdinalIgnoreCase)) "snapshot root is under TMP"
     Assert-That ((Get-Content -LiteralPath $agExist -Raw).Trim() -eq "exists") "snapshot exists while ccusage runs"
@@ -159,13 +177,14 @@ try {
     # 3. argument routing
     $cases = @(
         @{ Args = @("--json"); Expect = "daily --json" },
+        @{ Args = @("-j"); Expect = "daily -j" },
         @{ Args = @("monthly", "--json"); Expect = "monthly --json" },
         @{ Args = @("--since", "2026-11-01"); Expect = "daily --since 2026-11-01" },
-        @{ Args = @("--version"); Expect = "--version" },
-        @{ Args = @("--help"); Expect = "--help" },
-        @{ Args = @("-h"); Expect = "-h" },
-        @{ Args = @("-V"); Expect = "-V" },
-        @{ Args = @("-v"); Expect = "-v" },
+        @{ Args = @("--version"); Expect = "--version"; Passthrough = $true },
+        @{ Args = @("--help"); Expect = "--help"; Passthrough = $true },
+        @{ Args = @("-h"); Expect = "-h"; Passthrough = $true },
+        @{ Args = @("-V"); Expect = "-V"; Passthrough = $true },
+        @{ Args = @("-v"); Expect = "-v"; Passthrough = $true },
         @{ Args = @("-r"); Expect = "daily -r" },
         @{ Args = @("weekly"); Expect = "weekly" },
         @{ Args = @("antigravity", "daily"); Expect = "antigravity daily" }
@@ -173,7 +192,9 @@ try {
     foreach ($case in $cases) {
         $out = Invoke-Script $case.Args
         $actual = (Get-Content -LiteralPath $argsFile -Raw).Trim()
-        Assert-That ($actual -ceq $case.Expect) ("routes " + ($case.Args -join " ") + " -> " + $case.Expect)
+        $expected = $case.Expect
+        if (-not $case.Passthrough) { $expected += $cfgArgs }
+        Assert-That ($actual -ceq $expected) ("routes " + ($case.Args -join " ") + " -> " + $expected)
     }
 
     # 3b. help/version passthrough must not build a snapshot or override
@@ -181,6 +202,24 @@ try {
     $out = Invoke-Script @("--version")
     Assert-That ([string]::IsNullOrEmpty((Get-Content -LiteralPath $agFile -Raw).Trim())) "passthrough does not set ANTIGRAVITY_DATA_DIR"
     Assert-That ((Temp-Roots).Count -eq 0) "passthrough creates no temp snapshot"
+
+    # 3c. bundled pricing overrides are injected; a caller --config always wins
+    Assert-That (Test-Path -LiteralPath $pricingCfg -PathType Leaf) "bundled pricing overrides file exists beside the script"
+    $pbytes = [IO.File]::ReadAllBytes($pricingCfg)
+    $pbom = ($pbytes.Length -ge 3) -and ($pbytes[0] -eq 239) -and ($pbytes[1] -eq 187) -and ($pbytes[2] -eq 191)
+    Assert-That (-not $pbom) "pricing overrides file has no BOM"
+    $pjson = $null
+    try { $pjson = (Get-Content -LiteralPath $pricingCfg -Raw) | ConvertFrom-Json } catch { }
+    Assert-That (($null -ne $pjson) -and ($null -ne $pjson.defaults.pricingOverrides.'big-pickle') -and ($null -ne $pjson.defaults.pricingOverrides.'gemini-4-hydrogen-tiered-high')) "pricing overrides cover big-pickle and gemini-4-hydrogen-tiered-high"
+    $out = Invoke-Script @("--since", "2026-11-01")
+    $actual = (Get-Content -LiteralPath $argsFile -Raw).Trim()
+    Assert-That ($actual -ceq ("daily --since 2026-11-01 --config " + $pricingCfg)) "pricing config appended to routed args"
+    $out = Invoke-Script @("daily", "--config", "C:\custom\ccusage.json")
+    $actual = (Get-Content -LiteralPath $argsFile -Raw).Trim()
+    Assert-That ($actual -ceq "daily --config C:\custom\ccusage.json") "caller --config wins and is not duplicated"
+    $out = Invoke-Script @("daily", "--config=C:\custom\ccusage.json")
+    $actual = (Get-Content -LiteralPath $argsFile -Raw).Trim()
+    Assert-That ($actual -ceq "daily --config=C:\custom\ccusage.json") "caller --config=value wins and is not duplicated"
 
     # 4. exit code passthrough (.ps1 and .cmd) and cleanup after failure
     $env:CCUSAGE_EXIT = "2"
@@ -301,6 +340,32 @@ try {
     Assert-That ((Temp-Roots).Count -eq 0) "temp cleaned after native failure"
     $env:PATH = $savedPath
 
+    # 9d. ccusage stderr warnings become stdout notices; successful --json/-j
+    #     runs stay pure JSON and suppress notices; failing runs keep both.
+    $env:PATH = $binWarn + ";" + $saved["PATH"]
+    $out = Invoke-Script @("--json")
+    $exitWarn = $LASTEXITCODE
+    $text = ($out -join "`n")
+    $jsonOk = $false
+    try { $null = ($text | ConvertFrom-Json); $jsonOk = $true } catch { Write-Host ("      json parse error: " + $_.Exception.Message) }
+    Assert-That ($exitWarn -eq 0) "warn stub --json run exits 0"
+    Assert-That ($jsonOk) "successful --json output stays parseable"
+    Assert-That ($text -notmatch "stderr-warning-line") "warning suppressed for successful --json"
+    $out = Invoke-Script @("-j")
+    $text = ($out -join "`n")
+    Assert-That (($LASTEXITCODE -eq 0) -and ($text -notmatch "stderr-warning-line")) "-j is recognized as JSON mode"
+    $out = Invoke-Script @()
+    $text = ($out -join "`n")
+    Assert-That ($LASTEXITCODE -eq 0) "warn stub text run exits 0"
+    Assert-That ($text -match '\[ccusage [^\]]+\]\s+stderr-warning-line') "text mode republishes stderr warning on stdout with notice prefix"
+    Assert-That ($text -notmatch "NativeCommandError") "captured warning produces no NativeCommandError"
+    $env:PATH = $binWarnFail + ";" + $saved["PATH"]
+    $out = Invoke-Script @("--json")
+    $text = ($out -join "`n")
+    Assert-That ($LASTEXITCODE -eq 3) "failing --json run preserves exit code 3"
+    Assert-That ($text -match '\[ccusage [^\]]+\]\s+stderr-warning-line') "failing --json run still shows notices"
+    $env:PATH = $savedPath
+
     # 9b. when every source fails, ANTIGRAVITY_DATA_DIR must point at an
     #     isolated empty root, not fall back to the locked originals.
     $onlyLocked = Join-Path $root "onlylocked"
@@ -365,7 +430,7 @@ try {
     Reset-Results
     & $cmd weekly *>&1 | Out-Null
     Assert-That ($LASTEXITCODE -eq 0) "cmd normal run exits 0"
-    Assert-That ((Get-Content -LiteralPath $argsFile -Raw).Trim() -eq "weekly") "cmd passes weekly through"
+    Assert-That ((Get-Content -LiteralPath $argsFile -Raw).Trim() -eq ("weekly" + $cfgArgs)) "cmd passes weekly through"
 
     # 13. CCUSAGE_ALL_TMPDIR overrides the system temp location
     $customTmp = Join-Path $root "custom-tmp"
